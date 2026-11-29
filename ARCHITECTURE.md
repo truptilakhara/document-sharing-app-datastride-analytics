@@ -1,125 +1,124 @@
-# Architecture — Secure Document Workspace
+# Architecture
 
-Written before the code; updated where the build proved a detail wrong (see DECISIONS.md).
+Written before the code and updated where the build showed a detail was wrong (see DECISIONS.md).
 
 ## 1. Parts of the system and request flow
 
-Stack: React (Vite) single-page app, Express 5 API, MongoDB (native driver), files on local disk, TypeScript throughout.
+The app is a React single-page app (built with Vite), an Express 5 API, MongoDB through the native driver, and files on the local disk. Everything is TypeScript.
 
 ```mermaid
 flowchart LR
-  B[Browser: React SPA] -->|HTTPS, session cookie| H[helmet + CSRF header check]
-  H --> R[Route table: every route declares its access rule]
-  R --> A[authenticate: session -> user loaded fresh from DB]
-  A --> P[authorize: policy.ts using role + ownership + grants + groups]
-  P --> S[Handler / service]
+  B[Browser: React app] -->|HTTPS, session cookie| H[helmet and CSRF header check]
+  H --> R[Route table: each route states its access rule]
+  R --> A[Authenticate: load session and user from database]
+  A --> P[Authorize: policy.ts checks role, owner, grants, groups]
+  P --> S[Route handler]
   S --> M[(MongoDB: users, sessions, groups, documents, shareLinks)]
-  S --> F[(Storage dir: random keys + tmp/)]
+  S --> F[(Storage folder: random file names and tmp)]
   W[Sweeper, every 60 s] --> M
   W --> F
-  V[Anonymous link viewer] -->|token in X-Share-Token header| H
+  V[Visitor with a link] -->|token in X-Share-Token header| H
 ```
 
-Download flow: browser requests `GET /api/documents/:id/versions/:n/content` -> session cookie resolves to a user -> the document is loaded and the policy decides -> the handler looks up the version's random storage key *inside that authorized document* -> the server streams the bytes with `Content-Disposition: attachment`, `nosniff` and `no-store`. The client never sees or supplies a storage path. The storage directory is never served statically.
+**Download.** The browser requests `GET /api/documents/:id/versions/:n/content`. The server finds the user from the session cookie, loads the document and asks the policy. Only then does it look up the file's random storage key inside that document and stream the file, with `Content-Disposition: attachment`, `nosniff` and `no-store`. The browser never sends or sees a file path, and the storage folder is not served directly.
 
-Upload flow: authenticate -> authorize (before one byte is read) -> multer streams to `storage/tmp/` with a 5 MB cap -> content validation -> **authorize again** (rights may have changed during a slow upload) -> rename to a random key -> one atomic MongoDB update records it -> on any failure the file is removed.
+**Upload.** The server checks permission before reading the file. The file goes to `storage/tmp/` with a 5 MB limit and its content is checked. Permission is then checked again, because it may have changed during a slow upload. The file is moved to a random name and recorded with one atomic database update. If any step fails, the file is removed.
 
 ## 2. Data model
 
 | Collection | Contents | Notes |
 |---|---|---|
 | `users` | username, displayName, scrypt hash, role | role is read on every request |
-| `sessions` | SHA-256 of cookie token, userId, expiresAt | TTL index; holds no role |
+| `sessions` | SHA-256 of cookie token, userId, expiresAt | expires automatically; holds no role |
 | `groups` | name, memberIds[] | index on `memberIds` |
-| `documents` | ownerId, filename, type, size, createdAt, updatedAt, `versions[]`, `lastVersion`, `grants[]`, deletedAt, deletedBy, purgeAt, linkEpoch | one document = one record |
-| `shareLinks` | SHA-256 of token, documentId, versionN, linkEpoch, createdBy, expiresAt, revokedAt | raw token never stored |
-| `meta` | storage-folder id | guards orphan cleanup |
+| `documents` | ownerId, filename, type, size, createdAt, updatedAt, `versions[]`, `lastVersion`, `grants[]`, deletedAt, deletedBy, purgeAt, linkEpoch | one document is one record |
+| `shareLinks` | SHA-256 of token, documentId, versionN, linkEpoch, createdBy, expiresAt, revokedAt | the token itself is not stored |
+| `meta` | storage folder id | protects against wrong cleanup |
 
-**Why versions and grants are embedded.** Every access decision and every version append then touches exactly one record, so MongoDB's single-document atomicity gives consistency without transactions (a replica set is therefore not required). Appending a version and allocating its number happen in one pipeline update, so two concurrent uploads cannot get the same number or overwrite each other. Both lists are small and bounded (500 versions, 200 grants), far below the 16 MB limit.
+**Why versions and grants are stored inside the document.** An access check and a new version then involve only one record. MongoDB updates a single record atomically, which gives consistency without transactions or a replica set. One update both assigns the version number and adds the version, so two uploads at the same time cannot get the same number or overwrite each other. Both lists are limited (500 versions, 200 grants), well within MongoDB's 16 MB record limit.
 
-**Who may see what.** Admins: all documents. Everyone else:
-`ownerId = me OR grants.principalId IN [me, ...ids of my groups]`.
-The same filter object (`visibleFilter`) is combined with search and type filters in the database, so results and counts can never include invisible documents (nothing is filtered after the fact).
+**Who can see what.** Admins see all documents. Others see a document if they own it, or if a grant names them or one of their groups. This condition (`visibleFilter`) is combined with search and type filters inside the database query, so lists and counts never include hidden documents.
 
-**Staying fast.** Indexes `{ownerId, updatedAt}`, `{grants.principalId, updatedAt}` (multikey) let each `$or` branch use an index; `{updatedAt}` serves admins; `{memberIds}` finds my groups in one query. The list is paginated and never returns version arrays. Filename search is an escaped case-insensitive substring match: it scans only the caller's visible set, which is fine at this scale but would move to a search index (Atlas Search) when admin-wide sets become large.
+**Speed.** There are indexes on `{ownerId, updatedAt}` and `{grants.principalId, updatedAt}` for the two parts of that condition, on `{updatedAt}` for admins, and on `{memberIds}` to find a user's groups. The list is paginated and leaves out version history. Filename search is a case-insensitive substring match over the documents the user can see. That is fine at this size; a large installation would need a search index such as Atlas Search.
 
 ## 3. Authorization
 
-Two layers, one place each:
+The logic lives in two files.
 
-1. `policy.ts` — pure functions with no I/O. `permissionsFor(actor, groupIds, document)` returns the set of allowed actions. Role is the ceiling; ownership and grants only decide what is available *under* that ceiling.
-2. `route.ts` — the only way to register an endpoint. `access` is a required field of the route type: `public`, `signedIn`, `role`, or `document(action)`. The registrar authenticates, loads the document and applies the policy before the handler runs; handlers receive the already-authorized document and never fetch documents by id themselves.
+1. `policy.ts` contains plain functions with no database or web code. Given a user (with role and groups), a document and the time, it decides which actions are allowed. The role sets the maximum. Ownership and grants only decide what is available within it.
+2. `route.ts` is the only way to add an endpoint. Every route must declare its `access`: `public`, `signedIn`, `role`, or `document` with an action. This code signs the user in, loads the document and applies the policy before the handler runs. Handlers receive the checked document and do not load documents by id themselves.
 
-A route cannot "forget" a rule: omitting `access` is a type error, and the test suite walks the exported route table and fails if any route is missing from the expected permission matrix.
+A route cannot skip the check: leaving out `access` is a type error, and a test fails if any route is missing from the permission table in the tests.
 
 | Action | Admin | Editor owner | Editor with edit grant | Editor with view grant | Viewer (any grant, or former owner) |
 |---|---|---|---|---|---|
-| see in list / view / download | yes | yes | yes | yes | yes |
+| see in list, view, download | yes | yes | yes | yes | yes |
 | upload new version | yes | yes | yes | no | no |
-| share / revoke | view or edit | view only | no | no | no |
-| delete / restore / purge | yes | yes | no | no | no |
+| share and remove sharing | view or edit | view only | no | no | no |
+| delete, restore, remove permanently | yes | yes | no | no | no |
 | temporary links | yes | yes | no | no | no |
-| view content while trashed | yes | yes | no (name only) | no (name only) | owner only |
+| view content while in trash | yes | yes | no (name only) | no (name only) | owner only |
 
-Status codes: no relationship with a document -> **404**, byte-for-byte the same as a non-existent or malformed id. Visible but not permitted -> **403**.
+If a user has no connection to a document, the server answers **404**, exactly as for an id that does not exist or is malformed. If the user can see it but may not do the action, it answers **403**.
 
 ## 4. Life of a temporary link
 
-- **Creation:** owner/admin picks 1 minute to 7 days (UI presets 15 min, 1 h, 24 h). Server generates 256 random bits, stores only the hash, returns the URL once. The link is pinned to the version current at creation, so later uploads are not silently published.
-- **Use:** the URL is `/s#<token>`. A fragment is never sent to the server, so tokens stay out of access logs and Referer headers; the viewer sends it in an `X-Share-Token` header. Each request re-checks: token hash exists, not revoked, `expiresAt > now`, document not trashed, **creator still has the right to create links** on it.
-- **Already watching:** the viewer runs a timer based on the server's clock and re-checks status every 5 s. On expiry or revocation it destroys the rendered content and shows "Link expired". The server refuses content independently of the client.
-- **Early end:** owner/admin lists active links and revokes any of them. Trashing the document revokes all links permanently; restore does not resurrect public access.
-- **Recipient can:** read one version of one document. **Cannot:** edit, share, list, see other versions, or learn ids. There is no account or cookie involved.
-- **View-only strength (accepted risk):** content is rendered in-page (PDF drawn to canvas, CSV/TXT as text) with no download button. This deters casual saving but cannot prevent it: the recipient's machine receives the bytes, so developer tools or screenshots work. We state this to the creator in the UI. Also accepted: anyone the link is forwarded to can use it; revocation takes up to 5 s to clear an open screen.
+- **Creation.** An owner or admin chooses from 1 minute to 7 days (the screen offers fixed choices). The server creates a 256-bit random token, stores only its hash and shows the link once. The link points to the version that is current at that moment, so later uploads are not shared by accident.
+- **Use.** The link is `/s#<token>`. Browsers do not send the part after `#` to servers, so the token stays out of access logs and Referer headers. The page sends it in an `X-Share-Token` header. On every request the server checks that the link exists, is not ended or expired, the document is not in the trash, and **the creator is still allowed to create links** for it.
+- **While someone is viewing.** The page runs a countdown based on the server's clock and checks the link every 5 seconds. When the link expires or is ended, the page removes the content and says so. The server refuses requests regardless of what the page does.
+- **Ending early.** An owner or admin can see active links and end any of them. Moving the document to the trash ends all its links for good; restoring it does not bring them back.
+- **Limits.** A visitor can read one version of one document. They cannot edit, share, list documents or see other versions, and they have no account or cookie.
+- **Accepted risks.** The page shows the content itself (PDF drawn as images, CSV and TXT as text) with no download button. This discourages saving but cannot stop it, because the file reaches the visitor's device. The creator is told this on screen. Anyone who receives a forwarded link can use it, and an open page can take up to 5 seconds to notice that a link was ended.
 
 ## 5. Life of a deleted document
 
-1. **Delete** sets `deletedAt`, `deletedBy`, `purgeAt = now + 7 days` and increments `linkEpoch` in one update. A link remembers the epoch it was made under, so this ends all links atomically, including one being created at the same moment. Files, versions and grants are untouched.
-2. **While trashed:** owner/admin can view and download all versions, restore, or purge. People who had a grant see only a tombstone (name, who deleted it, when). It is frozen: no uploads or sharing changes.
-3. **Restore** clears the three fields; versions and grants are exactly as before. (Group membership is live, so a person removed from a group meanwhile does not regain access.)
-4. **Purge** (manual, or automatic once `purgeAt` passes) atomically removes the record, then its links, then its files. From the moment `purgeAt` passes the document is already treated as gone by every query, even if the sweeper has not run.
-5. Restore and purge both filter on the current trashed state, so when they race exactly one wins.
+1. **Delete** records who deleted it and when, sets the permanent removal date to 7 days later, and increases `linkEpoch`, all in one update. Each link remembers the number it was created under, so this ends every link at once, including one being created at the same moment. Files, versions and sharing are not touched.
+2. **In the trash**, the owner and admins can view and download all versions, restore it or remove it permanently. People it was shared with see only the name, who deleted it and when. No uploads or sharing changes are allowed.
+3. **Restore** clears the deletion fields, so versions and sharing are as before. Group membership is always current, so someone removed from a group in the meantime does not get access back.
+4. **Permanent removal**, by hand or after 7 days, deletes the record, then its links, then its files. Once the 7 days pass, the document is treated as gone even if the cleanup has not run yet.
+5. If a restore and a permanent removal happen together, only one succeeds, because both require the document to still be in the trash.
 
 ## 6. Role and group changes for signed-in users
 
-The cookie holds only a random session id. Role and group membership are queried on every request, nothing is cached or embedded in a token, so a change applies on the very next action. The UI refreshes the current user on navigation, on window focus and after any 403, so buttons catch up; the server is authoritative regardless. Admins cannot change their own role, which keeps at least one admin.
+The cookie holds only a random session id. The server reads the user's role and groups on every request and caches neither, so a change applies on the next action. The screen reloads the user's details when they change page, return to the window or are refused an action. The server enforces the rules either way. Admins cannot change their own role, so at least one admin remains.
 
-## 7. Partial failures
+## 7. Failures partway through
 
-| Failure | Result and handling |
+| Failure | What happens |
 |---|---|
-| Client disconnects mid-upload | multer removes the temp file; nothing recorded |
-| Validation or re-authorization fails | temp file removed |
-| DB update fails after the file is moved | handler deletes the file |
-| Process crashes between move and DB update | unreferenced file; sweeper deletes storage files older than 1 h that no record references. It does so only if an id stored in the folder matches one stored in the database, so a wrong or wiped database cannot cause mass deletion |
-| Document trashed/purged during upload | commit filter does not match; file deleted; client told |
-| Crash between purge's DB delete and file delete | same orphan sweep finishes the job |
-| File missing on disk | download returns an error and logs it; never serves another file |
+| Connection drops during upload | the temporary file is removed and nothing is recorded |
+| File check or second permission check fails | the temporary file is removed |
+| Database update fails after the file is moved | the file is deleted |
+| Server crashes between moving the file and recording it | the sweeper later deletes unrecorded files older than 1 hour. It does this only if the storage folder and database carry the same id, so connecting the wrong or an empty database cannot delete everything |
+| Document is deleted during an upload | the update is refused, the file is deleted and the user is told |
+| Crash after removing a record but before its files | the same cleanup removes the files |
+| File missing from disk | the download shows an error and the server logs it |
 
-Ordering rule: **write file before record; delete record before file.** A crash can only leave a harmless orphan, never a record pointing at nothing. Limitation: no fsync, so sudden power loss could still truncate a just-written file.
+The rule is to **write the file before the record, and delete the record before the file**. A crash can leave an unused file, but not a record pointing to nothing. One gap remains: files are not forced to disk (fsync), so a power cut could damage a file just written.
 
 ## 8. Running on AWS
 
-- **Compute:** the container on ECS Fargate, two or more tasks, behind an ALB with TLS (ACM). Static assets on CloudFront.
-- **Files:** private S3 bucket, Block Public Access, SSE-KMS, versioning off (we version ourselves), lifecycle rule for `tmp/`. Storage is behind a small interface, so only that module changes.
-- **Private downloads:** keep streaming through the API (revocation is immediate). If bandwidth demands it, issue pre-signed URLs of about 30 s after authorization, accepting that short window.
-- **Data:** MongoDB Atlas (or DocumentDB after testing pipeline-update compatibility) in private subnets, backups and point-in-time recovery.
-- **Secrets:** AWS Secrets Manager injected as task environment; task IAM role limited to the one bucket and prefix. No keys in images.
-- **Deploy:** CI runs typecheck and tests, builds the image, pushes to ECR, rolling deploy with `/api/health` checks. Infrastructure in Terraform or CDK. Logs to CloudWatch, WAF rate limits on login and public-link paths.
+- **Servers:** the container on ECS Fargate with at least two copies, behind a load balancer with TLS. Web files served through CloudFront.
+- **Files:** a private S3 bucket with public access blocked and encryption on, plus a rule that clears temporary uploads. Only the storage module would change.
+- **Private downloads:** keep sending files through the API, so removing access works at once. If traffic requires it, use signed S3 URLs lasting about 30 seconds and accept that short window.
+- **Database:** MongoDB Atlas in private networking with backups. DocumentDB only after testing that it supports the update style used here.
+- **Secrets:** AWS Secrets Manager, passed to the containers at start. Their permissions cover only this bucket. No keys in images.
+- **Deployment:** the build pipeline runs the type check and tests, pushes the image to ECR and replaces containers gradually using `/api/health`. Infrastructure is defined in Terraform or CDK, logs go to CloudWatch, and a web firewall limits login and public link requests.
 
-## 9. Several copies behind a load balancer
+## 9. Running several copies behind a load balancer
 
-| Breaks | Fix |
+| Problem | Fix |
 |---|---|
-| Files on one instance's disk | S3 (or EFS) |
-| In-memory login rate limit is per instance | shared counter (Redis or Mongo TTL) or WAF rule |
-| Every instance runs the sweeper | safe (operations are idempotent and atomic) but wasteful; move to one scheduled task |
-| Orphan sweep on a shared store could race slow uploads | keep the age threshold; use S3 lifecycle on `tmp/` |
-| Clock differences affect expiry | NTP; compare with one source if needed |
+| Files are on one copy's disk | S3 or EFS |
+| Failed login limit is counted per copy | shared counter in the database or Redis, or a firewall rule |
+| Every copy runs the sweeper | harmless but wasteful; run it as one scheduled job |
+| Cleanup of shared storage could catch a slow upload | keep the age limit and let S3 clear temporary uploads |
+| Server clocks differ, affecting expiry | keep clocks synchronised |
 
-Sessions, roles, groups, links and version numbering already live in MongoDB and need no change.
+Sessions, roles, groups, links and version numbers are already in MongoDB and need no change.
 
-## 10. Left out, and next
+## 10. Left out, and what comes next
 
-Left out: registration, password reset, SSO, MFA, group deletion/rename, user management beyond roles, renaming documents, malware scanning, per-user quotas, audit log, CSV inspection service, S3 emulator.
-Next, in order: audit log; S3 storage adapter; malware scanning with a quarantine state; quotas and shared rate limiting; cursor pagination and indexed search.
+Left out: registration, password reset, SSO, two-factor login, renaming or deleting groups, creating users, renaming documents, virus scanning, storage quotas, an activity log, CSV inspection and S3-style storage.
+
+Next, in this order: an activity log, S3 storage, virus scanning before files become available, quotas and shared rate limits, then faster search and pagination.

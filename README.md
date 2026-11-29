@@ -93,4 +93,4 @@ npm run build && npm run demo
 
 ## View-only decision for temporary links
 
-The page renders the document itself (PDF onto canvases, CSV/TXT as text) with no download button or browser PDF toolbar, and removes it on expiry or revocation. This discourages saving but **cannot prevent it**: the bytes reach the recipient's device, so developer tools, screenshots or a camera still work. Real prevention would need server-side rasterising and watermarking, and even that cannot stop photographs. We chose honesty plus short lifetimes.
+The link page shows the document itself (PDF drawn as images, CSV and TXT as text) without a download button or the browser's PDF toolbar, and removes it when the link expires or is ended. This discourages saving but **cannot prevent it**: the file reaches the visitor's device, so developer tools, screenshots or a camera still work. Converting pages to watermarked images on the server would make copying harder, but could not stop photographs. The choice here is to say so clearly and keep links short-lived.
