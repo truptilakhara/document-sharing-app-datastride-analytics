@@ -1,0 +1,41 @@
+name: datastride-workspace
+
+services:
+  mongo:
+    image: mongo:8
+    # Not published to the host: only the other containers can reach the database.
+    volumes: [mongo-data:/data/db]
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    build: .
+    ports: ['127.0.0.1:${APP_PORT:-4000}:4000']
+    environment:
+      HOST: 0.0.0.0
+      MONGODB_URI: mongodb://mongo:27017
+      STORAGE_DIR: /data/storage
+    volumes: [files:/data/storage]
+    depends_on:
+      mongo: { condition: service_healthy }
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:4000/api/health']
+      interval: 10s
+      retries: 10
+
+  # docker compose run --rm --build tests
+  tests:
+    profiles: [test]
+    build: { context: ., target: build }
+    command: npm test
+    environment:
+      MONGODB_URI: mongodb://mongo:27017
+    depends_on:
+      mongo: { condition: service_healthy }
+
+volumes:
+  mongo-data:
+  files:
